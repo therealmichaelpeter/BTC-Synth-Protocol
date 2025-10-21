@@ -23,6 +23,7 @@
 (define-constant ERR-ORACLE-RESTRICTED (err u113))
 (define-constant ERR-CONTRACT-PAUSED (err u114))
 (define-constant ERR-COOLDOWN-NOT-ELAPSED (err u115))
+(define-constant ERR-INVALID-PARAMETER (err u116))
 
 ;; Collateralization requirements (150% = 1.5x overcollateralization)
 (define-constant minimum-collateral-percentage u150)
@@ -33,6 +34,9 @@
 
 ;; Oracle price freshness requirement (approximately 24 hours in blocks)
 (define-constant maximum-price-age-blocks u144)
+
+;; Maximum cooldown period (approximately 1 week in blocks)
+(define-constant maximum-cooldown-blocks u1008)
 
 ;; Fee rates stored as basis points where 100 basis points = 1%
 (define-data-var fee-rate-on-minting uint u50)
@@ -103,19 +107,25 @@
 (define-public (authorize-governance-address (governor-address principal))
   (begin
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
-    (map-set governance-authorization-registry
+    (asserts! (not (is-eq governor-address tx-sender)) ERR-INVALID-PARAMETER)
+    (asserts! (not (is-eq governor-address deployer-address)) ERR-INVALID-PARAMETER)
+    (ok (map-set governance-authorization-registry
       { governor-address: governor-address }
       { parameter-modification-allowed: true }
-    )
-    (ok true)
+    ))
   )
 )
 
 ;; Revoke governance authorization from an address
 (define-public (revoke-governance-authorization (governor-address principal))
-  (begin
+  (let
+    (
+      (auth-key { governor-address: governor-address })
+      (existing-auth (map-get? governance-authorization-registry auth-key))
+    )
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
-    (map-delete governance-authorization-registry { governor-address: governor-address })
+    (asserts! (is-some existing-auth) ERR-INVALID-PARAMETER)
+    (map-delete governance-authorization-registry auth-key)
     (ok true)
   )
 )
@@ -124,19 +134,24 @@
 (define-public (authorize-oracle-address (oracle-address principal))
   (begin
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
-    (map-set oracle-authorization-registry
+    (asserts! (not (is-eq oracle-address tx-sender)) ERR-INVALID-PARAMETER)
+    (ok (map-set oracle-authorization-registry
       { oracle-address: oracle-address }
       { price-update-allowed: true }
-    )
-    (ok true)
+    ))
   )
 )
 
 ;; Remove oracle authorization from an address
 (define-public (revoke-oracle-authorization (oracle-address principal))
-  (begin
+  (let
+    (
+      (auth-key { oracle-address: oracle-address })
+      (existing-auth (map-get? oracle-authorization-registry auth-key))
+    )
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
-    (map-delete oracle-authorization-registry { oracle-address: oracle-address })
+    (asserts! (is-some existing-auth) ERR-INVALID-PARAMETER)
+    (map-delete oracle-authorization-registry auth-key)
     (ok true)
   )
 )
@@ -170,6 +185,8 @@
 (define-public (adjust-cooldown-parameters (updated-redemption-cooldown uint))
   (begin
     (asserts! (check-governance-authorization) ERR-GOVERNOR-RESTRICTED)
+    (asserts! (<= updated-redemption-cooldown maximum-cooldown-blocks) ERR-INVALID-PARAMETER)
+    (asserts! (> updated-redemption-cooldown u0) ERR-INVALID-PARAMETER)
     (var-set blocks-required-for-redemption updated-redemption-cooldown)
     (ok true)
   )
@@ -183,6 +200,7 @@
     )
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
     (asserts! (> total-fees-available u0) ERR-COLLATERAL-INSUFFICIENT)
+    (asserts! (not (is-eq recipient-address (as-contract tx-sender))) ERR-INVALID-PARAMETER)
     (var-set accumulated-protocol-revenue u0)
     (try! (as-contract (stx-transfer? total-fees-available (as-contract tx-sender) recipient-address)))
     (ok total-fees-available)
@@ -193,6 +211,9 @@
 (define-public (register-synthetic-asset (asset-identifier (string-ascii 10)) (decimal-precision uint))
   (begin
     (asserts! (is-eq tx-sender deployer-address) ERR-OWNER-RESTRICTED)
+    (asserts! (> (len asset-identifier) u0) ERR-INVALID-PARAMETER)
+    (asserts! (and (>= decimal-precision u6) (<= decimal-precision u18)) ERR-INVALID-PARAMETER)
+    (asserts! (is-none (map-get? synthetic-asset-configuration { asset-identifier: asset-identifier })) ERR-INVALID-PARAMETER)
     (map-set synthetic-asset-configuration
       { asset-identifier: asset-identifier }
       {
@@ -222,6 +243,8 @@
     )
     (asserts! (check-oracle-authorization) ERR-ORACLE-RESTRICTED)
     (asserts! (is-eq (get currently-enabled asset-config) true) ERR-ASSET-NOT-SUPPORTED)
+    (asserts! (> new-price-value u0) ERR-INVALID-PARAMETER)
+    (asserts! (< new-price-value u1000000000000000000) ERR-INVALID-PARAMETER)
     (map-set oracle-price-feeds
       { asset-identifier: asset-identifier }
       {
@@ -277,6 +300,7 @@
       (current-user-position (map-get? collateralized-positions position-key))
     )
     (asserts! (not (var-get is-protocol-paused)) ERR-CONTRACT-PAUSED)
+    (asserts! (> collateral-deposit-amount u0) ERR-COLLATERAL-INSUFFICIENT)
     (asserts! (>= synthetic-mint-amount minimum-synthetic-mint-amount) ERR-MINT-BELOW-MINIMUM)
     (asserts! (<= synthetic-mint-amount maximum-synthetic-mint-amount) ERR-MINT-ABOVE-MAXIMUM)
     (asserts! (>= resulting-collateral-ratio minimum-collateral-percentage) ERR-COLLATERAL-INSUFFICIENT)
@@ -327,6 +351,7 @@
       (updated-collateral-total (+ (get locked-collateral-amount current-position) additional-amount))
     )
     (asserts! (not (var-get is-protocol-paused)) ERR-CONTRACT-PAUSED)
+    (asserts! (> additional-amount u0) ERR-INVALID-PARAMETER)
     (try! (stx-transfer? additional-amount tx-sender (as-contract tx-sender)))
     (map-set collateralized-positions
       position-key
@@ -364,6 +389,7 @@
     )
     (asserts! (not (var-get is-protocol-paused)) ERR-CONTRACT-PAUSED)
     (asserts! (>= blocks-elapsed-since-update (var-get blocks-required-for-redemption)) ERR-COOLDOWN-NOT-ELAPSED)
+    (asserts! (> synthetic-burn-amount u0) ERR-INVALID-PARAMETER)
     (asserts! (<= synthetic-burn-amount total-synthetic-in-position) ERR-COLLATERAL-INSUFFICIENT)
     (let
       (
